@@ -35,25 +35,20 @@ function rank(lists, exclude, limit, perSeed = 4) {
       const vote = list.weight * (1 - 0.8 * i / Math.max(1, n));
       let c = byKey.get(key);
       if (!c) {
-        c = { key, kind, title: t, score: 0, seed: list.seed, votes: /* @__PURE__ */ new Map() };
+        c = { key, kind, title: t, score: 0, seed: list.seed, voters: [], votes: /* @__PURE__ */ new Map() };
         byKey.set(key, c);
       }
       c.votes.set(list.seed, (c.votes.get(list.seed) ?? 0) + vote);
     });
   }
-  const scored = [...byKey.values()].map((c) => {
+  const scored = [];
+  for (const c of byKey.values()) {
     let total = 0;
-    let best = c.seed;
-    let bestVote = -Infinity;
-    for (const [seed, v] of c.votes) {
-      total += v;
-      if (v > bestVote) {
-        bestVote = v;
-        best = seed;
-      }
-    }
-    return { key: c.key, kind: c.kind, title: c.title, seed: best, score: total * quality(c.title) };
-  });
+    for (const v of c.votes.values()) total += v;
+    if (total <= 0) continue;
+    const voters = [...c.votes].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([seed]) => seed);
+    scored.push({ key: c.key, kind: c.kind, title: c.title, seed: voters[0], voters, score: total * quality(c.title) });
+  }
   scored.sort((a, b) => b.score - a.score);
   const out = [];
   const later = [];
@@ -130,9 +125,11 @@ function parseTaste(raw) {
   const titles = v?.titles;
   return Array.isArray(titles) ? titles.filter((t) => t && typeof t.id === "string") : [];
 }
+var DISMISSED = -3;
 function weigh(t, now = Date.now()) {
   const last = t.lastPlayed ? Date.parse(t.lastPlayed) : NaN;
   const age = Number.isFinite(last) ? Math.max(0, (now - last) / DAY) : 365;
+  if (t.dismissed) return { title: t, weight: DISMISSED, age };
   const finished = t.plays > 0 || t.progress >= 0.9;
   let w = 0;
   if (t.type === "movie") {
@@ -152,6 +149,13 @@ function weigh(t, now = Date.now()) {
 function seeds(titles, limit, now = Date.now()) {
   return titles.map((t) => weigh(t, now)).filter((w) => w.weight > 0).sort((a, b) => b.weight - a.weight).slice(0, limit);
 }
+function dismissed(titles, limit, now = Date.now()) {
+  return titles.filter((t) => t.dismissed).slice(0, limit).map((t) => weigh(t, now));
+}
+function likedHow(t) {
+  if (t.favorite || typeof t.rating === "number" && t.rating >= 8) return "loved";
+  return t.plays > 0 || t.progress >= 0.9 ? "finished" : "watched";
+}
 function becauseSeed(titles, now = Date.now()) {
   const recent = titles.map((t) => weigh(t, now)).filter((w) => w.weight >= 0.8).sort((a, b) => a.age - b.age).slice(0, 5);
   if (!recent.length) return null;
@@ -159,71 +163,48 @@ function becauseSeed(titles, now = Date.now()) {
 }
 
 // src/tmdb.ts
-var BASE = "https://api.themoviedb.org/3";
-var DAY2 = 86400;
 var host = null;
 function setTmdbHost(h) {
   host = h;
 }
-async function apiKey() {
-  const s = await host?.settings.get().catch(() => ({}));
-  const key = s?.tmdb_api_key;
-  return typeof key === "string" ? key.trim() : "";
-}
-async function get(path, params, ttlSeconds) {
-  const key = await apiKey();
-  if (!key) return null;
-  const query = new URLSearchParams(params).toString();
-  const cacheKey = `tmdb:${path}?${query}`;
-  const hit = await host?.cache.get(cacheKey).catch(() => null);
-  if (hit) return JSON.parse(hit);
-  const res = await fetch(`${BASE}${path}?${query}&api_key=${encodeURIComponent(key)}`, {
-    signal: AbortSignal.timeout(8e3)
-  }).catch(() => null);
-  if (!res?.ok) return null;
-  const body = await res.json().catch(() => null);
-  if (body) await host?.cache.set(cacheKey, JSON.stringify(body), ttlSeconds).catch(() => {
-  });
-  return body;
+async function get(path, query) {
+  const body = await host?.services.tmdb(path, query).catch(() => null);
+  return body && typeof body === "object" ? body : null;
 }
 var lang = (locale) => locale && /^[a-z]{2}(-[A-Z]{2})?$/.test(locale) ? locale : "en";
 async function recommendations(kind, id, locale) {
-  const body = await get(`/${kind}/${id}/recommendations`, { language: lang(locale), page: "1" }, 7 * DAY2);
+  const body = await get(`/${kind}/${id}/recommendations`, { language: lang(locale), page: "1" });
   return body?.results ?? [];
 }
 async function similar(kind, id, locale) {
-  const body = await get(`/${kind}/${id}/similar`, { language: lang(locale), page: "1" }, 7 * DAY2);
+  const body = await get(`/${kind}/${id}/similar`, { language: lang(locale), page: "1" });
   return body?.results ?? [];
 }
 async function trending(locale) {
-  const body = await get(`/trending/all/week`, { language: lang(locale) }, DAY2 / 2);
+  const body = await get(`/trending/all/week`, { language: lang(locale) });
   return (body?.results ?? []).filter((r) => r.media_type === "movie" || r.media_type === "tv");
 }
 async function findByImdb(imdbId) {
   const body = await get(
     `/find/${imdbId}`,
-    { external_source: "imdb_id" },
-    30 * DAY2
+    { external_source: "imdb_id" }
   );
   const movie = body?.movie_results?.[0];
   if (movie) return { kind: "movie", id: movie.id };
   const tv = body?.tv_results?.[0];
   return tv ? { kind: "tv", id: tv.id } : null;
 }
-async function titleName(kind, id, locale) {
-  const body = await get(`/${kind}/${id}`, { language: lang(locale) }, 7 * DAY2);
-  return body?.title ?? body?.name ?? null;
+async function details(kind, id, locale) {
+  const body = await get(`/${kind}/${id}`, { language: lang(locale) });
+  if (!body) return null;
+  const minutes = kind === "movie" ? body.runtime : body.episode_run_time?.[0] ?? body.last_episode_to_air?.runtime;
+  return { name: body.title ?? body.name ?? null, runtime: typeof minutes === "number" && minutes > 0 ? minutes : null };
 }
-async function keyWorks() {
-  const key = await apiKey();
-  if (!key) return null;
-  const res = await fetch(`${BASE}/configuration?api_key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(8e3) }).catch(() => null);
-  return !!res?.ok;
+async function tmdbWorks() {
+  return !!await get("/configuration", {});
 }
 
-// src/resources.ts
-var ROW = 30;
-var SEEDS = 12;
+// src/sources.ts
 var kindOfTitle = (t) => t.type === "series" ? "tv" : "movie";
 async function tmdbOf(kind, id, tmdbId) {
   const direct = tmdbId ?? (id.startsWith("tmdb:") ? id.slice(5) : void 0);
@@ -231,36 +212,83 @@ async function tmdbOf(kind, id, tmdbId) {
   if (/^tt\d+$/.test(id)) return findByImdb(id);
   return null;
 }
-function touched(titles) {
+function skipped(titles, exclude) {
   const out = /* @__PURE__ */ new Set();
   for (const t of titles) {
     const id = t.tmdbId ?? (t.id.startsWith("tmdb:") ? t.id.slice(5) : void 0);
     if (id) out.add(keyOf(kindOfTitle(t), id));
   }
+  for (const raw of typeof exclude === "string" ? exclude.split(",") : []) {
+    const m = /^tmdb:(?:(movie|tv):)?(\d+)$/.exec(raw.trim());
+    if (!m) continue;
+    for (const kind of m[1] ? [m[1]] : ["movie", "tv"]) out.add(keyOf(kind, m[2]));
+  }
   return out;
 }
-async function listsFor(weighed, locale, exclude) {
+async function listsFor(weighed, locale, skip) {
   return Promise.all(
     weighed.map(async (w) => {
       const ref = await tmdbOf(kindOfTitle(w.title), w.title.id, w.title.tmdbId);
       if (!ref) return null;
-      exclude.add(keyOf(ref.kind, ref.id));
+      skip.add(keyOf(ref.kind, ref.id));
       let results = await recommendations(ref.kind, ref.id, locale);
       if (results.length < 8) results = [...results, ...await similar(ref.kind, ref.id, locale)];
       return { seed: w.title.id, weight: w.weight, kind: ref.kind, results };
     })
   ).then((lists) => lists.filter((l) => !!l));
 }
-async function forYou(titles, locale) {
-  const exclude = touched(titles);
-  const top = seeds(titles, SEEDS);
+async function tasteLists(titles, seedCount, locale, skip) {
+  const top = seeds(titles, seedCount);
+  const lists = await listsFor([...top, ...dismissed(titles, seedCount)], locale, skip);
+  return { top, lists };
+}
+
+// src/tonight.ts
+var PICKS = 5;
+var CANDIDATES = 10;
+var SEEDS = 12;
+async function seedName(t, locale) {
+  const ref = await tmdbOf(kindOfTitle(t), t.id, t.tmdbId);
+  return ref ? (await details(ref.kind, ref.id, locale))?.name ?? null : null;
+}
+function whyLine(reasons) {
+  const [a, b] = reasons;
+  if (!a) return "Picked for your taste";
+  if (!b) return `Because you ${a.how} ${a.name}`;
+  return a.how === b.how ? `Because you ${a.how} ${a.name} and ${b.name}` : `Because you ${a.how} ${a.name} and ${b.how} ${b.name}`;
+}
+async function why(r, byId, locale) {
+  const voters = r.voters.map((id) => byId.get(id)).filter((t) => !!t).slice(0, 2);
+  const named = await Promise.all(voters.map(async (t) => ({ how: likedHow(t), name: await seedName(t, locale) })));
+  return whyLine(named.filter((n) => !!n.name));
+}
+async function tonight(titles, skip, maxMinutes, locale) {
+  const { top, lists } = await tasteLists(titles, SEEDS, locale, skip);
+  const cold = !top.length;
+  const candidates = cold ? rank([{ seed: "trending", weight: 1, kind: "movie", results: await trending(locale) }, ...lists], skip, CANDIDATES, CANDIDATES) : rank(lists, skip, CANDIDATES, 2);
+  const timed = await Promise.all(candidates.map(async (r) => ({ r, runtime: (await details(r.kind, r.title.id, locale))?.runtime ?? null })));
+  const fit = timed.filter(({ runtime }) => !maxMinutes || runtime !== null && runtime <= maxMinutes).slice(0, PICKS);
+  const byId = new Map(titles.map((t) => [t.id, t]));
+  const metas = await Promise.all(
+    fit.map(async ({ r, runtime }) => ({
+      ...toMeta(r.kind, r.title),
+      why: cold ? "Popular this week" : await why(r, byId, locale),
+      ...runtime ? { runtime } : {}
+    }))
+  );
+  return { metas };
+}
+
+// src/resources.ts
+var ROW = 30;
+var SEEDS2 = 12;
+async function forYou(titles, skip, locale) {
+  const { top, lists } = await tasteLists(titles, SEEDS2, locale, skip);
   if (!top.length) {
-    const popular = await trending(locale);
-    const ranked = rank([{ seed: "trending", weight: 1, kind: "movie", results: popular }], exclude, ROW, ROW);
-    return { metas: ranked.map((r) => toMeta(r.kind, r.title)) };
+    const popular = { seed: "trending", weight: 1, kind: "movie", results: await trending(locale) };
+    return { metas: rank([popular, ...lists], skip, ROW, ROW).map((r) => toMeta(r.kind, r.title)) };
   }
-  const lists = await listsFor(top, locale, exclude);
-  return { metas: rank(lists, exclude, ROW).map((r) => toMeta(r.kind, r.title)) };
+  return { metas: rank(lists, skip, ROW).map((r) => toMeta(r.kind, r.title)) };
 }
 var BECAUSE = {
   en: (t) => `Because you watched ${t}`,
@@ -272,42 +300,43 @@ var BECAUSE = {
   pt: (t) => `Porque voc\xEA assistiu ${t}`,
   zh: (t) => `\u56E0\u4E3A\u4F60\u770B\u8FC7\u300A${t}\u300B`
 };
-async function because(titles, locale) {
+async function because(titles, skip, locale) {
   const seed = becauseSeed(titles);
   if (!seed) return { metas: [] };
   const ref = await tmdbOf(kindOfTitle(seed.title), seed.title.id, seed.title.tmdbId);
   if (!ref) return { metas: [] };
-  const exclude = touched(titles);
-  const [list] = await listsFor([seed], locale, exclude);
-  if (!list?.results.length) return { metas: [] };
-  const metas = rank([list], exclude, 20, 20).map((r) => toMeta(r.kind, r.title));
-  const name = await titleName(ref.kind, ref.id, locale);
+  const [list, ...against] = await listsFor([seed, ...dismissed(titles, SEEDS2)], locale, skip);
+  if (!list?.results.length || list.seed !== seed.title.id) return { metas: [] };
+  const metas = rank([list, ...against], skip, 20, 20).map((r) => toMeta(r.kind, r.title));
+  const name = (await details(ref.kind, ref.id, locale))?.name;
   const lang2 = (locale ?? "en").split("-")[0];
   return { metas, ...name ? { name: (BECAUSE[lang2] ?? BECAUSE.en)(name) } : {} };
 }
-async function like(kind, rawId, titles, locale) {
+async function like(kind, rawId, skip, locale) {
   const id = typeof rawId === "string" ? rawId : "";
   const ref = id ? await tmdbOf(kind, id) : null;
   if (!ref) return { metas: [] };
-  const exclude = touched(titles);
-  exclude.add(keyOf(ref.kind, ref.id));
+  skip.add(keyOf(ref.kind, ref.id));
   let results = await recommendations(ref.kind, ref.id, locale);
   if (results.length < 8) results = [...results, ...await similar(ref.kind, ref.id, locale)];
-  return { metas: rank([{ seed: id, weight: 1, kind: ref.kind, results }], exclude, 20, 20).map((r) => toMeta(r.kind, r.title)) };
+  return { metas: rank([{ seed: id, weight: 1, kind: ref.kind, results }], skip, 20, 20).map((r) => toMeta(r.kind, r.title)) };
 }
 var resources = {
   catalog: async ({ id, extra, context }) => {
     const titles = parseTaste(extra.taste);
+    const skip = skipped(titles, extra.exclude);
     const locale = context?.user?.locale;
     switch (id) {
       case "for-you":
-        return forYou(titles, locale);
+        return forYou(titles, skip, locale);
+      case "tonight":
+        return tonight(titles, skip, Number(extra.maxMinutes) || void 0, locale);
       case "because":
-        return because(titles, locale);
+        return because(titles, skip, locale);
       case "like-movie":
-        return like("movie", extra.like, titles, locale);
+        return like("movie", extra.like, skip, locale);
       case "like-series":
-        return like("tv", extra.like, titles, locale);
+        return like("tv", extra.like, skip, locale);
       default:
         return { metas: [] };
     }
@@ -318,8 +347,8 @@ var resources = {
 var manifest_default = {
   id: "zero.picks",
   name: "Picks",
-  version: "1.0.0",
-  description: "Recommendations from what you watch: Top picks for you, Because you watched\u2026, and More like this on every movie and show, including titles you don't have yet.",
+  version: "1.1.0",
+  description: "Recommendations from what you watch: Top picks for you, Pick for tonight, Because you watched\u2026, and More like this on every movie and show, including titles you don't have yet.",
   provides: { recommendations: ["movies", "series"] },
   resources: ["catalog"],
   types: ["movie", "series"],
@@ -329,6 +358,13 @@ var manifest_default = {
       type: "movie",
       name: "Top picks for you",
       names: { en: "Top picks for you", de: "Top-Tipps f\xFCr dich", es: "Lo mejor para ti", fr: "Nos choix pour vous", it: "Scelti per te", nl: "Topkeuzes voor jou", pt: "Escolhas para voc\xEA", zh: "\u4E3A\u4F60\u7CBE\u9009" },
+      extra: ["taste"]
+    },
+    {
+      id: "tonight",
+      type: "movie",
+      name: "Pick for tonight",
+      names: { en: "Pick for tonight", de: "Tipp f\xFCr heute Abend", es: "Para esta noche", fr: "Pour ce soir", it: "Da vedere stasera", nl: "Tip voor vanavond", pt: "Para hoje \xE0 noite", zh: "\u4ECA\u665A\u770B\u4EC0\u4E48" },
       extra: ["taste"]
     },
     {
@@ -347,19 +383,10 @@ var manifest_default = {
     repo: "j4ckgrey/zero_picks",
     branch: "main",
     bundlePath: "dist/index.mjs",
-    settings: [
-      {
-        key: "tmdb_api_key",
-        type: "secret",
-        label: "TMDB API key",
-        description: "Picks asks TMDB which titles go with the ones you watch. A free key from themoviedb.org \u2192 Settings \u2192 API."
-      }
-    ],
     actions: [{ id: "status" }],
     ui: {
       card: [
-        { kind: "status", id: "status", title: "Status", source: "status" },
-        { kind: "form", id: "tmdb", title: "TMDB", fields: ["tmdb_api_key"] }
+        { kind: "status", id: "status", title: "Status", source: "status" }
       ]
     }
   }
@@ -367,11 +394,11 @@ var manifest_default = {
 
 // src/plugin.ts
 async function status() {
-  const ok = await keyWorks();
+  const ok = await tmdbWorks();
   return {
     ok: true,
     items: [
-      ok === null ? { label: "TMDB", value: "No API key yet \u2014 rows stay empty", tone: "warning" } : ok ? { label: "TMDB", value: "Connected", tone: "success" } : { label: "TMDB", value: "The key was refused", tone: "error" }
+      ok ? { label: "TMDB", value: "Connected through the server", tone: "success" } : { label: "TMDB", value: "The server's TMDB doesn't answer \u2014 rows stay empty", tone: "warning" }
     ]
   };
 }

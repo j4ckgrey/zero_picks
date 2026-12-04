@@ -1,8 +1,8 @@
 {
   "id": "zero.picks",
   "name": "Picks",
-  "version": "1.0.0",
-  "description": "Recommendations from what you watch: Top picks for you, Because you watched…, and More like this on every movie and show, including titles you don't have yet.",
+  "version": "1.1.0",
+  "description": "Recommendations from what you watch: Top picks for you, Pick for tonight, Because you watched…, and More like this on every movie and show, including titles you don't have yet.",
   "provides": { "recommendations": ["movies", "series"] },
   "resources": ["catalog"],
   "types": ["movie", "series"],
@@ -12,6 +12,13 @@
       "type": "movie",
       "name": "Top picks for you",
       "names": { "en": "Top picks for you", "de": "Top-Tipps für dich", "es": "Lo mejor para ti", "fr": "Nos choix pour vous", "it": "Scelti per te", "nl": "Topkeuzes voor jou", "pt": "Escolhas para você", "zh": "为你精选" },
+      "extra": ["taste"]
+    },
+    {
+      "id": "tonight",
+      "type": "movie",
+      "name": "Pick for tonight",
+      "names": { "en": "Pick for tonight", "de": "Tipp für heute Abend", "es": "Para esta noche", "fr": "Pour ce soir", "it": "Da vedere stasera", "nl": "Tip voor vanavond", "pt": "Para hoje à noite", "zh": "今晚看什么" },
       "extra": ["taste"]
     },
     {
@@ -30,19 +37,10 @@
     "repo": "j4ckgrey/zero_picks",
     "branch": "main",
     "bundlePath": "dist/index.mjs",
-    "settings": [
-      {
-        "key": "tmdb_api_key",
-        "type": "secret",
-        "label": "TMDB API key",
-        "description": "Picks asks TMDB which titles go with the ones you watch. A free key from themoviedb.org → Settings → API."
-      }
-    ],
     "actions": [{ "id": "status" }],
     "ui": {
       "card": [
-        { "kind": "status", "id": "status", "title": "Status", "source": "status" },
-        { "kind": "form", "id": "tmdb", "title": "TMDB", "fields": ["tmdb_api_key"] }
+        { "kind": "status", "id": "status", "title": "Status", "source": "status" }
       ]
     }
   }
