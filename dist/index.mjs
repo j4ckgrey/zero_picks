@@ -23,6 +23,9 @@ function quality(t) {
   const q = Math.max(0.1, Math.min(1, (avg - 4) / 4));
   return (t.vote_count ?? 0) < 50 ? q * 0.5 : q;
 }
+function onlyKind(lists, kind) {
+  return kind ? lists.map((l) => ({ ...l, results: l.results.filter((t) => kindOf(t, l.kind) === kind) })) : lists;
+}
 function rank(lists, exclude, limit, perSeed = 4) {
   const byKey = /* @__PURE__ */ new Map();
   for (const list of lists) {
@@ -262,10 +265,18 @@ async function why(r, byId, locale) {
   const named = await Promise.all(voters.map(async (t) => ({ how: likedHow(t), name: await seedName(t, locale) })));
   return whyLine(named.filter((n) => !!n.name));
 }
-async function tonight(titles, skip, maxMinutes, locale) {
+function kindExtra(raw) {
+  return raw === "movie" ? "movie" : raw === "series" ? "tv" : void 0;
+}
+async function tonight(titles, skip, maxMinutes, locale, kind) {
   const { top, lists } = await tasteLists(titles, SEEDS, locale, skip);
-  const cold = !top.length;
-  const candidates = cold ? rank([{ seed: "trending", weight: 1, kind: "movie", results: await trending(locale) }, ...lists], skip, CANDIDATES, CANDIDATES) : rank(lists, skip, CANDIDATES, 2);
+  const wanted = onlyKind(lists, kind);
+  let cold = !top.length;
+  let candidates = cold ? [] : rank(wanted, skip, CANDIDATES, 2);
+  if (!candidates.length) {
+    cold = true;
+    candidates = rank(onlyKind([{ seed: "trending", weight: 1, kind: "movie", results: await trending(locale) }, ...lists], kind), skip, CANDIDATES, CANDIDATES);
+  }
   const timed = await Promise.all(candidates.map(async (r) => ({ r, runtime: (await details(r.kind, r.title.id, locale))?.runtime ?? null })));
   const fit = timed.filter(({ runtime }) => !maxMinutes || runtime !== null && runtime <= maxMinutes).slice(0, PICKS);
   const byId = new Map(titles.map((t) => [t.id, t]));
@@ -330,7 +341,7 @@ var resources = {
       case "for-you":
         return forYou(titles, skip, locale);
       case "tonight":
-        return tonight(titles, skip, Number(extra.maxMinutes) || void 0, locale);
+        return tonight(titles, skip, Number(extra.maxMinutes) || void 0, locale, kindExtra(extra.kind));
       case "because":
         return because(titles, skip, locale);
       case "like-movie":
@@ -347,7 +358,7 @@ var resources = {
 var manifest_default = {
   id: "zero.picks",
   name: "Picks",
-  version: "1.1.0",
+  version: "1.2.0",
   description: "Recommendations from what you watch: Top picks for you, Pick for tonight, Because you watched\u2026, and More like this on every movie and show, including titles you don't have yet.",
   provides: { recommendations: ["movies", "series"] },
   resources: ["catalog"],
