@@ -160,9 +160,11 @@ function likedHow(t) {
   return t.plays > 0 || t.progress >= 0.9 ? "finished" : "watched";
 }
 function becauseSeed(titles, now = Date.now()) {
-  const recent = titles.map((t) => weigh(t, now)).filter((w) => w.weight >= 0.8).sort((a, b) => a.age - b.age).slice(0, 5);
-  if (!recent.length) return null;
-  return recent[Math.floor(now / DAY) % recent.length];
+  const day = Math.floor(now / DAY);
+  const recent = (type) => titles.filter((t) => type === "series" === (t.type === "series")).map((t) => weigh(t, now)).filter((w) => w.weight >= 0.8).sort((a, b) => a.age - b.age).slice(0, 5);
+  const [first, second] = day % 2 ? [recent("series"), recent("movie")] : [recent("movie"), recent("series")];
+  const pool = first.length ? first : second;
+  return pool.length ? pool[Math.floor(day / 2) % pool.length] : null;
 }
 
 // src/tmdb.ts
@@ -241,7 +243,11 @@ async function listsFor(weighed, locale, skip) {
   ).then((lists) => lists.filter((l) => !!l));
 }
 async function tasteLists(titles, seedCount, locale, skip) {
-  const top = seeds(titles, seedCount);
+  const half = Math.ceil(seedCount / 2);
+  const top = [
+    ...seeds(titles.filter((t) => t.type !== "series"), half),
+    ...seeds(titles.filter((t) => t.type === "series"), half)
+  ];
   const lists = await listsFor([...top, ...dismissed(titles, seedCount)], locale, skip);
   return { top, lists };
 }
@@ -295,11 +301,20 @@ var ROW = 30;
 var SEEDS2 = 12;
 async function forYou(titles, skip, locale) {
   const { top, lists } = await tasteLists(titles, SEEDS2, locale, skip);
-  if (!top.length) {
-    const popular = { seed: "trending", weight: 1, kind: "movie", results: await trending(locale) };
-    return { metas: rank([popular, ...lists], skip, ROW, ROW).map((r) => toMeta(r.kind, r.title)) };
+  const hot = await trending(locale);
+  const row = (kind) => {
+    const own = onlyKind(lists, kind);
+    const hasSeeds = top.some((w) => kindOfTitle(w.title) === kind);
+    const popular = { seed: "trending", weight: hasSeeds ? 0.3 : 1, kind, results: hot.filter((t) => kindOf(t, kind) === kind) };
+    return rank([...own, popular], skip, ROW, hasSeeds ? 4 : ROW);
+  };
+  const [movies, shows] = [row("movie"), row("tv")];
+  const metas = [];
+  for (let i = 0; metas.length < ROW && (i < movies.length || i < shows.length); i++) {
+    if (movies[i]) metas.push(toMeta(movies[i].kind, movies[i].title));
+    if (shows[i] && metas.length < ROW) metas.push(toMeta(shows[i].kind, shows[i].title));
   }
-  return { metas: rank(lists, skip, ROW).map((r) => toMeta(r.kind, r.title)) };
+  return { metas };
 }
 var BECAUSE = {
   en: (t) => `Because you watched ${t}`,
@@ -358,7 +373,7 @@ var resources = {
 var manifest_default = {
   id: "zero.picks",
   name: "Picks",
-  version: "1.2.0",
+  version: "1.2.1",
   description: "Recommendations from what you watch: Top picks for you, Pick for tonight, Because you watched\u2026, and More like this on every movie and show, including titles you don't have yet.",
   provides: { recommendations: ["movies", "series"] },
   resources: ["catalog"],
